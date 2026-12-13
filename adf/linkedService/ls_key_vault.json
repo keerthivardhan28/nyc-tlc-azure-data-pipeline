@@ -1,0 +1,12 @@
+{
+  "name": "ls_key_vault",
+  "type": "Microsoft.DataFactory/factories/linkedservices",
+  "properties": {
+    "description": "Key Vault for the optional Databricks Notebook activities. ADF authenticates with the factory's system-assigned managed identity: grant that identity the 'Key Vault Secrets User' role on the vault, then reference the secret from the Databricks linked service instead of pasting a token.",
+    "type": "AzureKeyVault",
+    "typeProperties": {
+      "baseUrl": "https://<your-key-vault-name>.vault.azure.net/"
+    },
+    "annotations": []
+  }
+}

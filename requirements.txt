@@ -3,10 +3,10 @@ pandas>=2.0
 numpy>=1.24
 pyarrow>=14.0
 
-# Optional: only for scripts/run_local.py, which runs the notebooks on a laptop.
-# These are the versions the Results table was produced with.
-# pyspark==3.5.3
-# delta-spark==3.2.0
-
 # Optional: only for scripts/download_tlc_data.py --upload-to
-# azure-storage-blob>=12.19
+# Authentication is by managed identity or `az login`; no key, no SAS token.
+# azure-identity>=1.16
+# azure-storage-file-datalake>=12.14
+
+# Spark, Delta and pytest are in requirements-dev.txt: they are only needed to
+# run the notebooks on a laptop or to run the test suite.

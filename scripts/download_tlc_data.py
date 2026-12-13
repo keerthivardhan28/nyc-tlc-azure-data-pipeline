@@ -6,7 +6,8 @@ Examples
     python scripts/download_tlc_data.py --month 2024-01
     python scripts/download_tlc_data.py --start 2024-01 --end 2024-03
     python scripts/download_tlc_data.py --zone-lookup-only
-    python scripts/download_tlc_data.py --month 2024-01 --upload-to abfss://landing@myaccount.dfs.core.windows.net
+    python scripts/download_tlc_data.py --month 2024-01 \
+        --upload-to abfss://landing@myaccount.dfs.core.windows.net/yellow
 
 Files land in ``data/landing/`` by default:
 
@@ -87,18 +88,51 @@ def download(url: str, destination: Path, retries: int = 3) -> Path:
     return destination
 
 
+def parse_abfss(destination: str) -> tuple[str, str, str]:
+    """``abfss://container@account.dfs.core.windows.net/dir`` -> (url, container, dir)."""
+    prefix = "abfss://"
+    if not destination.startswith(prefix):
+        raise ValueError(
+            "destination must be an abfss:// URL, for example "
+            "abfss://landing@myaccount.dfs.core.windows.net/yellow"
+        )
+    container, _, remainder = destination[len(prefix) :].partition("@")
+    host, _, directory = remainder.partition("/")
+    if not container or not host:
+        raise ValueError(f"could not read a container and host out of {destination!r}")
+    return f"https://{host}", container, directory.strip("/")
+
+
 def upload(local_path: Path, destination: str) -> None:
-    """Copy a local file to ADLS Gen2 / Blob Storage using a SAS-bearing URL.
+    """Copy a local file to ADLS Gen2 using the caller's identity.
 
-    ``destination`` must already include the SAS token, for example
-    ``abfss://landing@myaccount.dfs.core.windows.net/raw?<sas>``.
-    Requires ``azure-storage-blob`` (see requirements.txt).
+    No key and no SAS token: the credential comes from
+    ``tlc_pipeline.secrets.azure_credential()``, which prefers a managed identity
+    and falls back to the developer's ``az login``. That keeps the secret out of
+    the command line, the shell history and this file.
+
+    Requires ``azure-identity`` and ``azure-storage-file-datalake``
+    (see requirements.txt).
     """
-    from azure.storage.blob import BlobClient  # imported lazily on purpose
+    import sys
 
-    url = f"{destination.rstrip('/')}/{local_path.name}"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    try:
+        from azure.storage.filedatalake import DataLakeServiceClient
+    except ImportError as error:  # pragma: no cover - optional dependency
+        raise SystemExit(
+            "uploading needs azure-identity and azure-storage-file-datalake: "
+            "pip install azure-identity azure-storage-file-datalake"
+        ) from error
+
+    from tlc_pipeline.secrets import azure_credential
+
+    account_url, container, directory = parse_abfss(destination)
+    service = DataLakeServiceClient(account_url=account_url, credential=azure_credential())
+    file_system = service.get_file_system_client(container)
+    target = file_system.get_directory_client(directory) if directory else file_system.get_root_directory_client()
     with open(local_path, "rb") as handle:
-        BlobClient.from_blob_url(url).upload_blob(handle, overwrite=True)
+        target.get_file_client(local_path.name).upload_data(handle, overwrite=True)
     print(f"  uploaded to {destination.rstrip('/')}/{local_path.name}")
 
 
@@ -110,7 +144,7 @@ def main() -> int:
     parser.add_argument("--out", default="data/landing", help="output directory (default: data/landing)")
     parser.add_argument("--zone-lookup-only", action="store_true", help="only download taxi_zone_lookup.csv")
     parser.add_argument("--no-zone-lookup", action="store_true", help="skip taxi_zone_lookup.csv")
-    parser.add_argument("--upload-to", help="optional ADLS/SAS destination, see upload() docstring")
+    parser.add_argument("--upload-to", help="optional abfss:// destination, uploaded with your own identity")
     args = parser.parse_args()
 
     out_dir = Path(args.out)

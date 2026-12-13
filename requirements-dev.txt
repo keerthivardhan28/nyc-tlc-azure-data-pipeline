@@ -1,0 +1,10 @@
+# Everything you need to run the pipeline locally and to run the test suite.
+-r requirements.txt
+
+# Spark + Delta: used by scripts/run_local.py and the pytest suite.
+# These are the versions the Results table was produced with.
+pyspark==3.5.3
+delta-spark==3.2.0
+
+# Tests
+pytest>=8.0

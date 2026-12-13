@@ -9,14 +9,16 @@ dimensions) that a BI tool can query directly.
 The data is the NYC Taxi & Limousine Commission's yellow taxi trip records, the
 same public dataset used in most data engineering courses, but here it is treated
 like a production feed: schema drift, dirty rows, re-runs that must not duplicate
-data, and a data quality table that shows what each rule removed.
+data, a rejects table that shows exactly which rows a rule removed, and a run log
+that records every layer's status.
 
-> **Status:** the code, notebooks and ADF templates are complete, and the three
+> **Status:** the code, notebooks, ADF templates and tests are complete. The three
 > notebooks have been run end to end in local PySpark + Delta on a generated
-> sample month. They have **not** been run on Azure. [Results](#results) reports
-> that local run on synthetic trips, labelled as such, not a cloud run.
-> Everything listed under [What is built](#what-is-built-vs-what-is-next) exists
-> in the repo; everything under "what is next" does not exist yet.
+> sample month, and the test suite runs against a local Spark session. They have
+> **not** been run on Azure: there is no subscription behind this repository, so
+> the ADF pipeline, the Key Vault wiring and the managed identity grants are
+> reviewed configuration, not a tested deployment. [Results](#results) reports
+> the local run on synthetic trips, labelled as such.
 
 ## Architecture
 
@@ -25,16 +27,19 @@ flowchart TD
     A["TLC parquet, one file per month"] -->|"ADF binary copy"| B["ADLS Gen2 landing"]
     B -->|"01_bronze_ingest"| C["bronze.yellow_trips_raw"]
     C -->|"02_silver_transform"| D["silver.yellow_trips"]
+    C -->|"02_silver_transform"| R["dq.rejected_trips<br/>+ dq.rule_counts"]
     D -->|"03_gold_star_schema"| E["gold"]
     E --> F["fact_trips"]
     E --> G["dim_date, dim_zone,<br/>dim_vendor, dim_payment_type"]
     E --> H["daily_zone_revenue"]
+    B -.->|"every layer writes"| L["_meta/run_log"]
 ```
 
 In words: the TLC publishes one parquet file per month. ADF copies it into the
 lake without parsing it. Databricks then reads that file once for bronze, and
 each later layer reads only the layer before it, so a failure in silver never
-means re-downloading anything.
+means re-downloading anything. Every row that silver refuses lands in
+`dq.rejected_trips` with the rule that refused it.
 
 ## Layers
 
@@ -42,21 +47,30 @@ means re-downloading anything.
 | --- | --- | --- | --- |
 | Landing | - | The raw parquet file, byte for byte as TLC published it | ADF binary copy |
 | Bronze | `bronze.yellow_trips_raw` | Every source row, original column names, plus `source_month`, `_source_file`, `_ingested_at`, `_run_id` | Delta, `replaceWhere source_month` |
-| Silver | `silver.yellow_trips` | Typed, renamed, cleaned, deduplicated, with derived measures | Delta, dynamic partition overwrite on `pickup_date` |
-| Gold | `gold.fact_trips`, `gold.dim_*`, `gold.daily_zone_revenue` | Star schema and one aggregate | Delta, dimensions `MERGE`d, facts overwritten per partition |
-| Quality | `dq.rule_counts` | Rows kept and dropped per rule per month | Delta, `replaceWhere source_month` |
-| Ops | `_meta/run_log` | One row per notebook run: rows in, rows out, run id | Delta append |
+| Silver | `silver.yellow_trips` | Typed, renamed, cleaned, deduplicated, with derived measures | Delta, `replaceWhere pickup_month` |
+| Quality | `dq.rejected_trips` | Every rejected row, with `_reject_rule` and `_reject_reason` | Delta, `replaceWhere source_month` |
+| Quality | `dq.rule_counts` | Rows in and rows dropped per rule per month | Delta, `replaceWhere source_month` |
+| Gold | `gold.fact_trips`, `gold.dim_*`, `gold.daily_zone_revenue` | Star schema and one aggregate | Delta, dimensions `MERGE`d, facts replaced per month |
+| Ops | `_meta/run_log` | One row per layer per run: status, rows in and out, duration, error | Delta append |
 
 ## Repository layout
 
 ```
+src/tlc_pipeline/         the logic, importable and unit tested
+  config.py               month arithmetic, lake paths, PipelineConfig
+  schema.py               column contracts, casts, derived measures
+  quality.py              the rules, the rejects, the per-rule counts
+  delta_io.py             reads and writes, one helper per idempotency contract
+  observability.py        structured JSON logs and the run log table
+  pipeline.py             run_bronze / run_silver / run_gold
+  secrets.py              secret scope and managed identity helpers
 notebooks/
-  00_common.py            shared helpers (%run ./00_common)
+  00_common.py            shared setup: widgets, imports
   01_bronze_ingest.py     raw file -> bronze Delta table
-  02_silver_transform.py  clean, conform, derive, dedupe -> silver
+  02_silver_transform.py  clean, conform, validate, dedupe -> silver + dq
   03_gold_star_schema.py  star schema + daily zone aggregate
 adf/
-  linkedService/          HTTP source, ADLS Gen2 sink
+  linkedService/          HTTP source, ADLS Gen2 sink, Key Vault
   dataset/                binary source and sink datasets
   pipeline/pl_ingest_tlc_monthly.json
   README.md               how to import, and what you must fill in
@@ -64,7 +78,13 @@ scripts/
   download_tlc_data.py    download real monthly files (+ zone lookup)
   generate_sample_data.py synthetic month in the same schema, with dirty rows
   run_local.py            run the three notebooks on a laptop, print the counts
-docs/architecture.md      layer contracts, partitioning, re-run behaviour
+tests/                    pytest suite: rules, idempotency, failure paths, secrets
+docs/
+  architecture.md         layer contracts, partitioning, re-run behaviour
+  data-quality.md         every rule, what a rejection is, how to add one
+  security.md             where each secret lives, and what is unvalidated
+  monitoring.md           log lines, run log, the queries worth alerting on
+  adf-review.md           the ADF review: fixed, missing, how to verify
 ```
 
 ## Run it
@@ -102,8 +122,12 @@ internet, so upload the file instead of reading the URL:
 **Azure**, if you have a subscription: create a storage account with hierarchical
 namespace, a `landing` container, and run the ADF pipeline from `adf/` (see
 `adf/README.md`). Then use
-`storage_root = abfss://landing@<account>.dfs.core.windows.net` and
-`landing_path = abfss://landing@<account>.dfs.core.windows.net/landing/yellow`.
+`storage_root = abfss://landing@<account>.dfs.core.windows.net`.
+
+The notebooks import `tlc_pipeline`, so the repo has to be a **Git folder**
+(Repos) in Databricks: the working directory is then the repo root and `src/` is
+found automatically. If you imported the notebooks one by one instead, set the
+environment variable `TLC_PIPELINE_SRC` to the absolute path of `src/`.
 
 ### 3. Run the notebooks in order
 
@@ -131,43 +155,58 @@ file. Gold is the only place joins and aggregation happen, so a BI question neve
 touches raw data.
 
 **Why Delta Lake.** Three things this pipeline needs and plain parquet does not
-give: `MERGE` for the dimensions, partition-level overwrite for idempotent
-re-runs, and schema evolution when TLC adds a column. Delta also gives time
-travel, so a bad silver write can be inspected before it is fixed.
+give: `MERGE` for the dimensions, selective overwrite for idempotent re-runs, and
+schema evolution when TLC adds a column. Delta also gives time travel, so a bad
+silver write can be inspected before it is fixed.
+
+**Why `replaceWhere` on the month, and not dynamic partition overwrite.**
+Dynamic partition overwrite replaces only the partitions present in the batch,
+which is wrong the moment a day stops producing rows: a rule change that removes
+every trip on 5 January would leave 5 January's old rows in the table forever.
+`replaceWhere pickup_month = '2024-01'` replaces the whole logical slice,
+including partitions the new batch does not contain, and Delta refuses the write
+if any row falls outside the predicate, so a filter bug cannot write the wrong
+month. `tests/test_delta_io.py` tests exactly that case.
 
 **How a failed run is re-run without duplicates.** The unit of work is one month,
-and every write is partition-scoped:
+and every write is month-scoped:
 
-* Bronze uses `replaceWhere source_month = '2024-01'`, which replaces exactly
-  that partition and leaves every other month alone.
-* Silver and gold run with `spark.sql.sources.partitionOverwriteMode=dynamic`, so
-  an overwrite touches only the `pickup_date` partitions present in the batch.
+* Bronze replaces `source_month = '2024-01'`, leaving every other month alone.
+* Silver, the rejects table, the DQ counts, the fact and the aggregate all
+  replace their month the same way.
+* Dimensions are `MERGE`d on their key, so a re-run updates a member instead of
+  adding a second one.
 * The ADF pipeline checks whether the file already landed and skips the copy
   unless `forceReload` is true, so a retried pipeline does not re-download.
 
-The result: run the same month twice and you get the same table, not double the
-rows. Nothing in this pipeline appends blindly.
+The result: run the same month twice and you get the same tables, not double the
+rows. `tests/test_pipeline.py` runs all three layers twice and compares the row
+counts of nine tables.
 
-**Why partition by `pickup_date` in silver and gold, but by `source_month` in
-bronze.** Bronze is an ingestion log, so its natural unit is the file. Silver and
-gold are queried by date, so they are partitioned by date. `docs/architecture.md`
-covers the trade-off (small files as the month count grows) and what to change
-when that starts to bite.
+**One source of truth for column names.** `src/tlc_pipeline/schema.py` defines the
+bronze, typed and silver column lists, and `assert_columns` checks the frame
+after every transformation. This replaced the older version's rules, which were
+written against the raw bronze names (`tpep_pickup_datetime`) while filtering the
+renamed frame: that resolves only through Spark's fallback on a plain projection
+and fails as soon as the frame is cached, written and re-read, or built in a test.
 
 **Schema drift is expected, not an error.** TLC added `airport_fee` in 2021 and
 `cbd_congestion_fee` in 2025. Bronze is read and written with `mergeSchema`, and
 silver reads the optional columns defensively (`optional("airport_fee")` returns
 a typed null when the column is missing), so a 2019 file and a 2025 file can flow
-through the same code.
+through the same code. Numeric casts use `try_cast`, so a malformed value becomes
+a null that the quality layer judges, instead of a job that dies mid-month.
 
 **The unknown member.** Every dimension has a `-1` row ("Unknown"). A trip with a
 null zone or an unmapped payment code still joins, so fact row counts never
 change because of a join. Silent row loss in a star schema is very hard to notice
 later.
 
-**Quality rules are counted, not just applied.** `dq.rule_counts` records how many
-rows each rule removed per month. A rule that suddenly removes 30% of a month is
-a source problem, and this table is where you would see it.
+**Quality rules are counted and kept.** `dq.rule_counts` records how many rows
+each rule removed per month, and `dq.rejected_trips` keeps the rows themselves
+with `_reject_rule` and `_reject_reason`. A rule that suddenly removes 30% of a
+month is a source problem, and the rejected rows are how you tell a real source
+problem from a rule that is too strict. `docs/data-quality.md` has the full list.
 
 ## Data quality rules (silver)
 
@@ -182,6 +221,32 @@ a source problem, and this table is where you would see it.
 | `pickup_zone_present` | a trip with no pickup zone cannot be mapped |
 | `pickup_inside_source_month` | real TLC files contain stray records from other months |
 | `duplicate_trip_removed` | no official trip id exists, so a documented natural key is used |
+
+Each row is rejected by the first rule it fails, so every rejected row has one
+reason. A null is a failure, not a silent pass: a null `fare_amount` used to
+disappear without a trace and now appears in `dq.rejected_trips`.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+75 tests, all against a local Spark + Delta session, no cluster and no Azure:
+
+| File | What it covers |
+| --- | --- |
+| `tests/test_config.py` | month arithmetic, path building, config validation |
+| `tests/test_schema.py` | column contracts, casts, derived measures, malformed values |
+| `tests/test_quality.py` | every rule fires and records its reason, nulls, duplicates, counts add up, rules work on a materialised frame |
+| `tests/test_delta_io.py` | re-run does not duplicate, a dropped day is removed, months are isolated, `MERGE` is SCD1 |
+| `tests/test_pipeline.py` | all three layers end to end, re-runs, missing file, missing zone lookup, recovery after a failed layer |
+| `tests/test_secrets.py` | secret resolution and the "never hardcode it" error |
+| `tests/test_no_secrets.py` | no token, key, connection string or SAS signature in any tracked file |
+
+`.github/workflows/ci.yml` runs the same command on GitHub Actions with Java 11
+and Python 3.11.
 
 ## Results
 
@@ -200,10 +265,14 @@ this repo end to end, in local mode, on one generated month:
 | --- | --- |
 | Bronze rows | 50,250 |
 | Silver rows after quality rules | 48,750 |
-| Rows removed by quality rules | 1,500 |
+| Rows rejected (kept in `dq.rejected_trips`) | 1,500 |
 | Duplicate rows removed | 250 |
 | Gold `fact_trips` rows | 48,750 |
 | Distinct pickup zones in gold | 17 |
+| `dim_zone` / `dim_date` rows | 266 / 32 |
+| `dim_vendor` / `dim_payment_type` rows | 3 / 6 |
+| `daily_zone_revenue` rows | 527 |
+| Layer wall time (bronze / silver / gold) | 22.7s / 45.8s / 46.5s |
 
 Rules that fired, as recorded in `dq.rule_counts`. `Rows in` is the row count
 when the rule was applied, and the rules run in this order:
@@ -222,18 +291,14 @@ when the rule was applied, and the rules run in this order:
 | `pickup_inside_source_month` | 49,250 | 250 |
 | `duplicate_trip_removed` | 49,000 | 250 |
 
-Dimension and aggregate output from the same run: `dim_zone` 266 rows (the 265
-real TLC zones plus the unknown member), `dim_date` 32 rows (31 days plus the
-unknown member), `dim_vendor` 3, `dim_payment_type` 6, `daily_zone_revenue` 527
-date x zone rows, and `_meta/run_log` 3 rows, one per layer.
-
-`distinct pickup zones in gold` is 17 because the generator draws from 17 zone
-ids, so 17 is a property of the sample, not of the pipeline: a real file covers
-all 265 zones.
+The rejected rows add up to the same 1,500, and the top pickup zone in the
+month is Union Sq with 2,966 trips. `distinct pickup zones in gold` is 17 because
+the generator draws from 17 zone ids, so 17 is a property of the sample, not of
+the pipeline: a real file covers all 265 zones.
 
 These are sample-run numbers. A real TLC month is a much bigger file (the
-2024-01 parquet is 49.9 MB) and will produce different figures; that run is the
-one worth quoting, and this table is where it goes.
+2024-01 parquet is 49.9 MB, about 3 million rows) and will produce different
+figures; that run is the one worth quoting, and this table is where it goes.
 
 ### Reproduce these numbers on a laptop
 
@@ -241,7 +306,7 @@ No Azure and no Databricks account needed. Java 11 or newer, and the first run
 takes a minute longer because it downloads the Delta Lake jars:
 
 ```bash
-pip install "pyspark==3.5.3" "delta-spark==3.2.0"
+pip install -r requirements-dev.txt
 python scripts/generate_sample_data.py --month 2024-01 --rows 50000 --out local_lake/landing
 python scripts/download_tlc_data.py --zone-lookup-only --out local_lake/landing
 python scripts/run_local.py --source-month 2024-01 --storage-root local_lake
@@ -253,29 +318,45 @@ parts: `dbutils.widgets` (fed from the command line), `display()`, and the `%md`
 and `%run` directives. It then prints the counts shown above. `--summary-only`
 re-prints those counts from an existing lake without re-running the notebooks.
 
+## Monitoring and security
+
+Every layer writes one structured JSON log line and one row in
+`<root>/_meta/run_log` with its status, rows in, rows out, rows rejected,
+duration and error message. `docs/monitoring.md` lists the four queries worth
+alerting on (a failed layer, a month that did not load, a rule that suddenly
+removes much more, a layer that got much slower).
+
+No credential is in this repository, and `tests/test_no_secrets.py` fails the
+build if one appears. ADLS access uses the ADF managed identity, the optional
+Databricks token belongs in Key Vault (`adf/linkedService/ls_key_vault.json`),
+and the upload script authenticates with your own identity instead of a SAS
+token. `docs/security.md` has the detail, including what is not validated.
+
 ## What is built vs what is next
 
 **Built**
 
-* ADF ingestion: linked services, binary datasets, and a pipeline that skips
-  files that already landed and retries the copy.
-* Bronze, silver and gold notebooks with parameterised run date and month.
+* ADF ingestion: linked services, binary datasets, a fail-fast guard for an empty
+  month list, and a pipeline that skips files that already landed and retries the
+  copy. Reviewed in `docs/adf-review.md`, not deployed.
+* Bronze, silver and gold notebooks, now thin wrappers over a tested package.
 * A star schema with `MERGE`d dimensions, an unknown member, and one aggregate.
-* Data quality rules that are counted into a table instead of silently filtering.
-* A run log, a download script, a synthetic data generator, and this README.
+* Quality rules with a rejects table and per-rule counts.
+* Structured logs and a run log with status, duration and error per layer.
+* A pytest suite (75 tests) and GitHub Actions CI.
 * A real end-to-end run of all three notebooks on one generated month, with the
   measured output in [Results](#results).
 
 **Next**
 
-* Run it on one real TLC month (locally or on Azure) and add those numbers
-  next to the sample run in Results.
-* Screenshots of the ADF pipeline run and the Databricks job (real ones, from a
-  real run).
+* Run it on one real TLC month (locally or on Azure) and add those numbers next
+  to the sample run in Results.
+* Deploy the ADF pipeline to a real subscription and replace the "unvalidated"
+  notes with the actual run history.
 * A Databricks Workflow (or ADF Notebook activities) that chains the three
   notebooks on a schedule instead of running them by hand.
-* Tests: a small pytest suite over the transformation functions once they are
-  extracted from the notebooks.
+* Screenshots of the ADF pipeline run and the Databricks job (real ones, from a
+  real run).
 * A dashboard on `daily_zone_revenue` (Databricks SQL or Power BI).
 
 ## Data source

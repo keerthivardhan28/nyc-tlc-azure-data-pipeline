@@ -1,21 +1,78 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 00 - Shared helpers
+# MAGIC # 00 - Shared setup
 # MAGIC
 # MAGIC Imported by the other notebooks with `%run ./00_common`.
 # MAGIC
-# MAGIC Everything here works on Databricks **and** in a plain Spark session, so the
-# MAGIC notebooks can be tested outside Databricks: widgets fall back to defaults when
-# MAGIC `dbutils` is not available.
+# MAGIC This file does two things: it makes the `tlc_pipeline` package importable,
+# MAGIC and it turns notebook widgets into one `PipelineConfig`. The logic itself
+# MAGIC lives in `src/tlc_pipeline/` so it can be unit tested without a cluster.
+# MAGIC
+# MAGIC **Where the package has to be.** The notebooks find it by walking up from
+# MAGIC the working directory (or from this file) looking for `src/tlc_pipeline`.
+# MAGIC In Databricks that means the repo must be a **Git folder** (Repos), where
+# MAGIC the working directory is the repo root. If you imported the notebooks one
+# MAGIC by one into the workspace instead, set the environment variable
+# MAGIC `TLC_PIPELINE_SRC` to the absolute path of the `src` folder.
 
 # COMMAND ----------
 
-import re
-from datetime import date, datetime
+import os
+import sys
+from datetime import date
+
+
+def _add_pipeline_src() -> str:
+    """Put the repo's `src` folder on sys.path and return it."""
+    candidates = []
+    env = os.environ.get("TLC_PIPELINE_SRC")
+    if env:
+        candidates.append(env)
+    try:
+        candidates.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    candidates.append(os.getcwd())
+
+    for start in candidates:
+        current = os.path.abspath(start)
+        for _ in range(6):
+            src = os.path.join(current, "src")
+            if os.path.isdir(os.path.join(src, "tlc_pipeline")):
+                if src not in sys.path:
+                    sys.path.insert(0, src)
+                return src
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+
+    raise ImportError(
+        "could not find the tlc_pipeline package. Put this repo in a Databricks Git folder "
+        "(so the working directory is the repo root), or set TLC_PIPELINE_SRC to the "
+        "absolute path of the repo's src folder."
+    )
+
+
+SRC_PATH = _add_pipeline_src()
+
+from tlc_pipeline.config import PipelineConfig, month_for_run_date, paths, parse_month, run_id  # noqa: E402
+from tlc_pipeline.observability import log_event  # noqa: E402
+from tlc_pipeline.pipeline import run_bronze, run_gold, run_silver  # noqa: E402
+from tlc_pipeline.quality import apply_rules, rules_for_month  # noqa: E402
+from tlc_pipeline.schema import SILVER_COLUMNS, prepare_silver  # noqa: E402
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Widgets
+# MAGIC
+# MAGIC `dbutils` only exists inside Databricks. Outside it (the local runner, a
+# MAGIC test) the helpers fall back to defaults, which is why the same notebook
+# MAGIC code runs in both places.
 
 
 def text_widget(name: str, default: str, label: str) -> None:
-    """Create a Databricks text widget if dbutils exists, otherwise do nothing."""
     try:
         dbutils.widgets.text(name, default, label)  # noqa: F821
     except Exception:
@@ -23,7 +80,6 @@ def text_widget(name: str, default: str, label: str) -> None:
 
 
 def widget(name: str, default: str | None = None) -> str | None:
-    """Read a widget value, falling back to ``default`` outside Databricks."""
     try:
         value = dbutils.widgets.get(name)  # noqa: F821
         if value not in (None, ""):
@@ -38,102 +94,29 @@ def require(name: str) -> str:
     if value is None or str(value).strip() == "":
         raise ValueError(
             f"Parameter '{name}' is required. Set the notebook widget '{name}', "
-            "or run scripts/download_tlc_data.py and pass a local path."
+            "for example /Volumes/workspace/tlc/landing or abfss://landing@<account>.dfs.core.windows.net"
         )
     return str(value).strip()
 
 
-def paths(storage_root: str) -> dict[str, str]:
-    """All layer paths under one lake root.
+def pipeline_config() -> PipelineConfig:
+    """Read the widgets and build the config every layer takes."""
+    text_widget("run_date", "", "Run date, YYYY-MM-DD (default: today)")
+    text_widget("source_month", "", "Source month, YYYY-MM (default: previous month of run_date)")
+    text_widget("storage_root", "", "Lake root: abfss://... or /Volumes/... or /tmp/tlc")
+    text_widget("landing_path", "", "Optional: folder holding the raw parquet (default: <storage_root>/landing)")
+    text_widget("zone_lookup_path", "", "Optional: taxi_zone_lookup.csv (default: <storage_root>/landing/taxi_zone_lookup.csv)")
 
-    ``storage_root`` is whatever your environment uses:
-      * ADLS Gen2:  abfss://lake@<account>.dfs.core.windows.net/
-      * UC volume:  /Volumes/<catalog>/<schema>/<volume>
-      * local disk: /tmp/tlc   (handy for a quick local test)
-    """
-    root = storage_root.rstrip("/")
-    return {
-        "landing": f"{root}/landing",
-        "bronze": f"{root}/bronze",
-        "silver": f"{root}/silver",
-        "gold": f"{root}/gold",
-        "dq": f"{root}/dq",
-        "meta": f"{root}/_meta",
-    }
-
-
-def parse_month(value: str) -> str:
-    """Validate a YYYY-MM string and return it normalised."""
-    match = re.fullmatch(r"(\d{4})-(\d{1,2})", str(value).strip())
-    if not match:
-        raise ValueError(f"Expected a month as YYYY-MM, got {value!r}")
-    year, month = int(match.group(1)), int(match.group(2))
-    if not 1 <= month <= 12:
-        raise ValueError(f"Month out of range in {value!r}")
-    return f"{year:04d}-{month:02d}"
-
-
-def month_bounds(month: str) -> tuple[date, date]:
-    """First day of the month and first day of the next month."""
-    year, mon = (int(part) for part in month.split("-"))
-    start = date(year, mon, 1)
-    end = date(year + 1, 1, 1) if mon == 12 else date(year, mon + 1, 1)
-    return start, end
-
-
-def month_for_run_date(run_date: str) -> str:
-    """The month a daily run should process: the previous calendar month.
-
-    TLC publishes a month's file partway through the following month, so the
-    daily job re-processes the most recently closed month and is idempotent.
-    """
-    day = datetime.strptime(run_date, "%Y-%m-%d").date()
-    first_of_this_month = day.replace(day=1)
-    if first_of_this_month.month == 1:
-        return f"{first_of_this_month.year - 1}-12"
-    return f"{first_of_this_month.year}-{first_of_this_month.month - 1:02d}"
-
-
-def run_id() -> str:
-    return datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-
-
-def log_run(spark, meta_path: str, *, layer: str, source_month: str, rows_in: int, rows_out: int, run: str, notes: str = "") -> None:
-    """Append one audit row per notebook run to <root>/_meta/run_log."""
-    schema = (
-        "logged_at timestamp, layer string, source_month string, "
-        "rows_in long, rows_out long, run_id string, notes string"
-    )
-    row = [(datetime.utcnow(), layer, source_month, int(rows_in), int(rows_out), run, notes)]
-    (
-        spark.createDataFrame(row, schema)
-        .write.format("delta")
-        .mode("append")
-        .option("mergeSchema", "true")
-        .save(f"{meta_path.rstrip('/')}/run_log")
+    run_date = widget("run_date") or date.today().isoformat()
+    source_month = widget("source_month") or month_for_run_date(run_date)
+    return PipelineConfig(
+        storage_root=require("storage_root"),
+        source_month=source_month,
+        run_date=run_date,
+        run=run_id(),
+        landing_path=widget("landing_path") or "",
+        zone_lookup_path=widget("zone_lookup_path") or "",
     )
 
 
-def upsert(spark, df, path: str, key: str) -> None:
-    """MERGE ``df`` into the Delta table at ``path`` on ``key`` (create it if missing)."""
-    from delta.tables import DeltaTable
-
-    if DeltaTable.isDeltaTable(spark, path):
-        (
-            DeltaTable.forPath(spark, path)
-            .alias("target")
-            .merge(df.alias("source"), f"target.{key} = source.{key}")
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .execute()
-        )
-    else:
-        df.write.format("delta").save(path)
-
-
-def register_table(spark, table_name: str, path: str) -> None:
-    """Register a path-based Delta table in the metastore, ignoring catalog errors."""
-    try:
-        spark.sql(f"CREATE TABLE IF NOT EXISTS {table_name} USING DELTA LOCATION '{path}'")
-    except Exception as error:  # noqa: BLE001 - a missing schema is not fatal
-        print(f"note: could not register {table_name} ({error}); query the path instead")
+print(f"tlc_pipeline imported from {SRC_PATH}")
