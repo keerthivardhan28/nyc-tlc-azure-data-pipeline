@@ -1,0 +1,14 @@
+{
+  "name": "ls_http_tlc",
+  "type": "Microsoft.DataFactory/factories/linkedservices",
+  "properties": {
+    "description": "Public NYC TLC download host. No credentials: the bucket is open. Fill in the base URL if TLC ever changes it.",
+    "type": "HttpServer",
+    "typeProperties": {
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data",
+      "enableServerCertificateValidation": true,
+      "authenticationType": "Anonymous"
+    },
+    "annotations": []
+  }
+}

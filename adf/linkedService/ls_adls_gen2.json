@@ -1,0 +1,12 @@
+{
+  "name": "ls_adls_gen2",
+  "type": "Microsoft.DataFactory/factories/linkedservices",
+  "properties": {
+    "description": "ADLS Gen2 lake. REPLACE <storage-account> with your account name, and either grant the factory's managed identity the Storage Blob Data Contributor role on the container, or add a SAS credential.",
+    "type": "AzureBlobFS",
+    "typeProperties": {
+      "url": "https://<storage-account>.dfs.core.windows.net"
+    },
+    "annotations": []
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "ds_binary_tlc_source",
+  "type": "Microsoft.DataFactory/factories/datasets",
+  "properties": {
+    "description": "One monthly parquet file on the TLC host, named by the fileName parameter.",
+    "linkedServiceName": {
+      "referenceName": "ls_http_tlc",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {
+      "fileName": {
+        "type": "string"
+      }
+    },
+    "annotations": [],
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "HttpServerLocation",
+        "relativeUrl": {
+          "value": "@dataset().fileName",
+          "type": "Expression"
+        }
+      }
+    }
+  }
+}

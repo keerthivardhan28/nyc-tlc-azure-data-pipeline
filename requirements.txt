@@ -1,0 +1,12 @@
+# Core: used by the download and sample-data scripts
+pandas>=2.0
+numpy>=1.24
+pyarrow>=14.0
+
+# Optional: only for scripts/run_local.py, which runs the notebooks on a laptop.
+# These are the versions the Results table was produced with.
+# pyspark==3.5.3
+# delta-spark==3.2.0
+
+# Optional: only for scripts/download_tlc_data.py --upload-to
+# azure-storage-blob>=12.19

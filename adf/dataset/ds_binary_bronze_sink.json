@@ -1,0 +1,39 @@
+{
+  "name": "ds_binary_bronze_sink",
+  "type": "Microsoft.DataFactory/factories/datasets",
+  "properties": {
+    "description": "Landing folder in ADLS Gen2. The copy writes the file byte for byte, so the parquet stays exactly as TLC published it.",
+    "linkedServiceName": {
+      "referenceName": "ls_adls_gen2",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {
+      "container": {
+        "type": "string",
+        "defaultValue": "landing"
+      },
+      "folder": {
+        "type": "string",
+        "defaultValue": "yellow"
+      },
+      "fileName": {
+        "type": "string"
+      }
+    },
+    "annotations": [],
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobFSLocation",
+        "fileName": {
+          "value": "@dataset().fileName",
+          "type": "Expression"
+        },
+        "folderPath": {
+          "value": "@concat(dataset().container, '/', dataset().folder)",
+          "type": "Expression"
+        }
+      }
+    }
+  }
+}

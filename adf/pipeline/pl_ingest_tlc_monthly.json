@@ -1,0 +1,203 @@
+{
+  "name": "pl_ingest_tlc_monthly",
+  "properties": {
+    "description": "Copies one or more monthly NYC TLC yellow-taxi parquet files from the public TLC host into the ADLS Gen2 landing folder. Files are copied byte for byte; all transformation happens in Databricks. Re-running a month is safe: the pipeline skips a file that has already landed unless forceReload is true.",
+    "activities": [
+      {
+        "name": "LogRunStart",
+        "type": "SetVariable",
+        "dependsOn": [],
+        "policy": {
+          "secureOutput": false,
+          "secureInput": false
+        },
+        "userProperties": [],
+        "typeProperties": {
+          "variableName": "runStartedAt",
+          "value": {
+            "value": "@utcnow()",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "ForEachMonth",
+        "type": "ForEach",
+        "dependsOn": [
+          {
+            "activity": "LogRunStart",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "userProperties": [],
+        "typeProperties": {
+          "items": {
+            "value": "@pipeline().parameters.monthsToIngest",
+            "type": "Expression"
+          },
+          "isSequential": true,
+          "activities": [
+            {
+              "name": "GetLandedFile",
+              "type": "GetMetadata",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "0.00:05:00",
+                "retry": 1,
+                "retryIntervalInSeconds": 30,
+                "secureOutput": false,
+                "secureInput": false
+              },
+              "userProperties": [],
+              "typeProperties": {
+                "dataset": {
+                  "referenceName": "ds_binary_bronze_sink",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "container": {
+                      "value": "@pipeline().parameters.bronzeContainer",
+                      "type": "Expression"
+                    },
+                    "folder": {
+                      "value": "@pipeline().parameters.bronzeFolder",
+                      "type": "Expression"
+                    },
+                    "fileName": {
+                      "value": "@concat(pipeline().parameters.filePrefix, item(), '.parquet')",
+                      "type": "Expression"
+                    }
+                  }
+                },
+                "fieldList": [
+                  "exists"
+                ]
+              }
+            },
+            {
+              "name": "IfFileMissingOrForceReload",
+              "type": "IfCondition",
+              "dependsOn": [
+                {
+                  "activity": "GetLandedFile",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "userProperties": [],
+              "typeProperties": {
+                "expression": {
+                  "value": "@or(pipeline().parameters.forceReload, not(activity('GetLandedFile').output.exists))",
+                  "type": "Expression"
+                },
+                "ifTrueActivities": [
+                  {
+                    "name": "CopyMonthlyFile",
+                    "type": "Copy",
+                    "dependsOn": [],
+                    "policy": {
+                      "timeout": "01:00:00",
+                      "retry": 2,
+                      "retryIntervalInSeconds": 60,
+                      "secureOutput": false,
+                      "secureInput": false
+                    },
+                    "userProperties": [],
+                    "typeProperties": {
+                      "source": {
+                        "type": "BinarySource",
+                        "storeSettings": {
+                          "type": "HttpReadSettings",
+                          "requestMethod": "GET",
+                          "requestTimeout": "00:15:00"
+                        },
+                        "formatSettings": {
+                          "type": "BinaryReadSettings"
+                        }
+                      },
+                      "sink": {
+                        "type": "BinarySink",
+                        "storeSettings": {
+                          "type": "AzureBlobFSWriteSettings"
+                        }
+                      },
+                      "enableStaging": false
+                    },
+                    "inputs": [
+                      {
+                        "referenceName": "ds_binary_tlc_source",
+                        "type": "DatasetReference",
+                        "parameters": {
+                          "fileName": {
+                            "value": "@concat(pipeline().parameters.filePrefix, item(), '.parquet')",
+                            "type": "Expression"
+                          }
+                        }
+                      }
+                    ],
+                    "outputs": [
+                      {
+                        "referenceName": "ds_binary_bronze_sink",
+                        "type": "DatasetReference",
+                        "parameters": {
+                          "container": {
+                            "value": "@pipeline().parameters.bronzeContainer",
+                            "type": "Expression"
+                          },
+                          "folder": {
+                            "value": "@pipeline().parameters.bronzeFolder",
+                            "type": "Expression"
+                          },
+                          "fileName": {
+                            "value": "@concat(pipeline().parameters.filePrefix, item(), '.parquet')",
+                            "type": "Expression"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "variables": {
+      "runStartedAt": {
+        "type": "String"
+      }
+    },
+    "parameters": {
+      "monthsToIngest": {
+        "type": "array",
+        "defaultValue": [
+          "2024-01"
+        ]
+      },
+      "filePrefix": {
+        "type": "string",
+        "defaultValue": "yellow_tripdata_"
+      },
+      "bronzeContainer": {
+        "type": "string",
+        "defaultValue": "landing"
+      },
+      "bronzeFolder": {
+        "type": "string",
+        "defaultValue": "yellow"
+      },
+      "forceReload": {
+        "type": "bool",
+        "defaultValue": false
+      }
+    },
+    "annotations": [
+      "tlc",
+      "ingestion",
+      "idempotent"
+    ]
+  }
+}
