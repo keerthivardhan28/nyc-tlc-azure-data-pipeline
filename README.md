@@ -18,7 +18,9 @@ that records every layer's status.
 > **not** been run on Azure: there is no subscription behind this repository, so
 > the ADF pipeline, the Key Vault wiring and the managed identity grants are
 > reviewed configuration, not a tested deployment. [Results](#results) reports
-> the local run on synthetic trips, labelled as such.
+> the local run on synthetic trips, labelled as such, and
+> [What is validated](#what-is-validated-and-what-is-not) lists exactly what was run
+> and what was not.
 
 ## Architecture
 
@@ -245,8 +247,33 @@ python -m pytest
 | `tests/test_secrets.py` | secret resolution and the "never hardcode it" error |
 | `tests/test_no_secrets.py` | no token, key, connection string or SAS signature in any tracked file |
 
-`.github/workflows/ci.yml` runs the same command on GitHub Actions with Java 11
-and Python 3.11.
+The suite takes about six minutes on one machine, mostly Spark session startup and
+Delta commits rather than data volume. No cluster, no Azure account, no network
+access is needed.
+
+## What is validated, and what is not
+
+Validated here, by running it:
+
+* the three notebooks end to end in local PySpark 3.5.3 + Delta 3.2.0 on one
+  generated month, which is where the numbers in [Results](#results) come from
+* the 75 tests in `tests/`, against a local Spark session
+* the Delta behaviour the design relies on: `replaceWhere` re-runs leave the row
+  count unchanged, a day that stops producing rows is removed, `MERGE` behaves as
+  SCD1, and the run log accepts the new columns on an older table
+
+Not validated, because there is no Azure subscription behind this repository:
+
+* the ADF pipeline has never been deployed to a data factory or run
+* the managed identity role assignments (Storage Blob Data Contributor, Key Vault
+  Secrets User) are instructions, not permissions anyone granted
+* the Key Vault linked service and the Databricks secret scope are templates
+* the notebooks have never run on a Databricks cluster: the local harness runs the
+  same code, but the widget, cluster and Volumes behaviour is untested
+* `scripts/download_tlc_data.py --upload-to` has not uploaded to a real ADLS
+  account, and `azure_identity` is not installed here
+* the pipeline has not been run on a real TLC month: every number in Results is
+  from the generated sample, and the README says so where the numbers appear
 
 ## Results
 
@@ -343,7 +370,7 @@ token. `docs/security.md` has the detail, including what is not validated.
 * A star schema with `MERGE`d dimensions, an unknown member, and one aggregate.
 * Quality rules with a rejects table and per-rule counts.
 * Structured logs and a run log with status, duration and error per layer.
-* A pytest suite (75 tests) and GitHub Actions CI.
+* A pytest suite of 75 tests, run locally against Spark 3.5.3 + Delta 3.2.0.
 * A real end-to-end run of all three notebooks on one generated month, with the
   measured output in [Results](#results).
 

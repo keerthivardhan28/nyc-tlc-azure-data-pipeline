@@ -79,11 +79,14 @@ def test_rerunning_silver_does_not_change_the_month(spark, lake):
     assert run_log.filter(F.col("status") != "SUCCEEDED").count() == 0
 
 
-def test_rerunning_gold_does_not_duplicate_facts_or_dimensions(spark, lake):
-    first = config_for(lake, "RUN1")
-    run_bronze(spark, first)
-    run_silver(spark, first)
-    run_gold(spark, first)
+def test_rerunning_gold_does_not_duplicate_facts_or_dimensions(spark, lake, make_bronze):
+    """Gold twice over the same silver month: facts replaced, dimensions merged."""
+    from tlc_pipeline.delta_io import write_month_replace
+    from tlc_pipeline.schema import prepare_silver
+
+    cfg = config_for(lake, "RUN1")
+    silver = prepare_silver(make_bronze([clean_row(index) for index in range(5)]))
+    write_month_replace(spark, silver, cfg.silver_table, "2024-01", column="pickup_month", partition_by="pickup_date")
 
     def counts():
         return tuple(
@@ -91,9 +94,11 @@ def test_rerunning_gold_does_not_duplicate_facts_or_dimensions(spark, lake):
             for name in ("fact_trips", "daily_zone_revenue", "dim_zone", "dim_vendor", "dim_payment_type", "dim_date")
         )
 
+    run_gold(spark, cfg)
     before = counts()
     run_gold(spark, config_for(lake, "RUN2"))
     assert counts() == before
+    assert before[0] == 5
 
 
 def test_missing_source_file_fails_with_guidance_and_a_failed_run_log_row(spark, tmp_path):
